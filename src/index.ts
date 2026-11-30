@@ -1,5 +1,8 @@
 import { Hono } from 'hono'
+import { handleQueue } from './consumer'
+import type { Env } from './env'
 import { ApiError } from './errors'
+import { invoiceApprovedEventId, invoiceApprovedMessageSchema } from './messages'
 import {
   createInvoiceSchema,
   listInvoicesQuerySchema,
@@ -81,7 +84,30 @@ const updateWhenStatus = async (
   throw statusConflict(await findInvoice(db, id), action)
 }
 
-const app = new Hono<{ Bindings: CloudflareBindings }>()
+// 承認イベントをキュー invoice-events に送る（docs/spec.md「7. 承認イベント」）。
+// 承認はもう確定しているので、ここで失敗しても例外は投げず、ログを出すだけにする（そのメッセージは失われる）。
+const sendInvoiceApproved = async (env: Env, invoice: Invoice): Promise<void> => {
+  const eventId = invoiceApprovedEventId(invoice.id)
+  try {
+    const message = invoiceApprovedMessageSchema.parse({
+      type: 'invoice.approved',
+      eventId,
+      invoiceId: invoice.id,
+      clientName: invoice.clientName,
+      amount: invoice.amount,
+      approvedAt: invoice.decidedAt,
+    })
+    // ローカル確認用: 同じメッセージを 2 回送り、consumer の冪等性を確かめる
+    const times = env.SIMULATE_DUPLICATE_SEND === 'true' ? 2 : 1
+    for (let i = 0; i < times; i++) {
+      await env.INVOICE_EVENTS.send(message, { contentType: 'json' })
+    }
+  } catch (err) {
+    console.error('承認イベントを送れませんでした', { eventId, err })
+  }
+}
+
+const app = new Hono<{ Bindings: Env }>()
 
 app.get('/', (c) => {
   return c.text('Hello Hono!')
@@ -165,6 +191,7 @@ app.post('/invoices/:id/approve', async (c) => {
     "status = 'approved', decided_at = ?, updated_at = ?",
     [now, now],
   )
+  await sendInvoiceApproved(c.env, invoice)
   return c.json(invoice)
 })
 
@@ -214,4 +241,8 @@ app.onError((err, c) => {
   )
 })
 
-export default app
+// HTTP は Hono アプリ、キューのメッセージは consumer が受け取る
+export default {
+  fetch: app.fetch,
+  queue: handleQueue,
+} satisfies ExportedHandler<Env>

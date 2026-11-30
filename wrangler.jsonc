@@ -12,7 +12,33 @@
       "database_id": "local-only",
       "migrations_dir": "migrations"
     }
-  ]
+  ],
+  // 承認イベントのキュー（docs/spec.md「7. 承認イベント」）。D1 と同じくローカル（wrangler dev）専用。
+  "queues": {
+    "producers": [
+      {
+        "binding": "INVOICE_EVENTS",
+        "queue": "invoice-events"
+      }
+    ],
+    "consumers": [
+      {
+        // 失敗したら 1 秒おきに最大 3 回まで再試行し（計 4 回）、それでもだめなら DLQ に移す
+        "queue": "invoice-events",
+        "max_batch_size": 10,
+        "max_batch_timeout": 1,
+        "max_retries": 3,
+        "retry_delay": 1,
+        "dead_letter_queue": "invoice-events-dlq"
+      },
+      {
+        // DLQ に移ったメッセージを受け取り、エラーとしてログを出す
+        "queue": "invoice-events-dlq",
+        "max_batch_size": 10,
+        "max_batch_timeout": 1
+      }
+    ]
+  }
   // "compatibility_flags": [
   //   "nodejs_compat"
   // ],
