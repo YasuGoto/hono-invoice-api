@@ -2,7 +2,17 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "my-app",
   "main": "src/index.ts",
-  "compatibility_date": "2026-11-19"
+  "compatibility_date": "2026-11-19",
+  // ローカル（wrangler dev）専用の D1。Cloudflare アカウントがないため、database_id は仮の値にしている。
+  // 空欄にすると deploy 時にリモートの D1 が自動作成されることがあるので、わざと実在しない値を入れている。
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "invoice-db",
+      "database_id": "local-only",
+      "migrations_dir": "migrations"
+    }
+  ]
   // "compatibility_flags": [
   //   "nodejs_compat"
   // ],
