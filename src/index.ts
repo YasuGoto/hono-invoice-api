@@ -20,46 +20,87 @@ type Invoice = {
   decidedAt: string | null
 }
 
-// メモリ上の保存先（Worker のインスタンスごとに別々で、再起動すると消える）
-const invoices: Invoice[] = []
+// D1 の invoices テーブルの行（migrations/0001_create_invoices.sql）
+type InvoiceRow = {
+  id: string
+  client_name: string
+  amount: number
+  status: InvoiceStatus
+  rejection_reason: string | null
+  created_at: string
+  updated_at: string
+  decided_at: string | null
+}
+
+const toInvoice = (row: InvoiceRow): Invoice => ({
+  id: row.id,
+  clientName: row.client_name,
+  amount: row.amount,
+  status: row.status,
+  rejectionReason: row.rejection_reason,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+  decidedAt: row.decided_at,
+})
 
 const newInvoiceId = () => `inv_${crypto.randomUUID()}`
 
-const findInvoice = (id: string): Invoice => {
-  const invoice = invoices.find((invoice) => invoice.id === id)
-  if (!invoice) {
+const findInvoice = async (db: D1Database, id: string): Promise<Invoice> => {
+  const row = await db.prepare('SELECT * FROM invoices WHERE id = ?').bind(id).first<InvoiceRow>()
+  if (!row) {
     throw new ApiError(404, 'NOT_FOUND', '指定された請求書が見つかりません')
   }
-  return invoice
+  return toInvoice(row)
 }
 
-// 請求書が expected の状態でなければ 409 INVALID_STATUS_TRANSITION
-const assertStatus = (invoice: Invoice, expected: InvoiceStatus, action: string): void => {
-  if (invoice.status !== expected) {
-    throw new ApiError(
-      409,
-      'INVALID_STATUS_TRANSITION',
-      `現在のステータス（${invoice.status}）では${action}できません`,
-      [{ field: 'status', message: `現在のステータスは ${invoice.status} です` }],
-    )
-  }
+// 請求書が今の状態では操作できないときの 409 INVALID_STATUS_TRANSITION
+const statusConflict = (invoice: Invoice, action: string): ApiError =>
+  new ApiError(
+    409,
+    'INVALID_STATUS_TRANSITION',
+    `現在のステータス（${invoice.status}）では${action}できません`,
+    [{ field: 'status', message: `現在のステータスは ${invoice.status} です` }],
+  )
+
+// status が expected のときだけ set の内容で更新し、更新後の請求書を返す。
+// 状態の確認と更新を 1 つの UPDATE で行うので、同時に来たリクエストで二重に承認されることはない。
+// 更新できなかったときは読み直して、請求書がなければ 404、状態が違えば 409 を返す。
+const updateWhenStatus = async (
+  db: D1Database,
+  id: string,
+  expected: InvoiceStatus,
+  action: string,
+  set: string,
+  values: unknown[],
+): Promise<Invoice> => {
+  const row = await db
+    .prepare(`UPDATE invoices SET ${set} WHERE id = ? AND status = ? RETURNING *`)
+    .bind(...values, id, expected)
+    .first<InvoiceRow>()
+  if (row) return toInvoice(row)
+  throw statusConflict(await findInvoice(db, id), action)
 }
 
-const app = new Hono()
+const app = new Hono<{ Bindings: CloudflareBindings }>()
 
 app.get('/', (c) => {
   return c.text('Hello Hono!')
 })
 
-app.get('/invoices', (c) => {
+app.get('/invoices', async (c) => {
   const { status } = validate(listInvoicesQuerySchema, c.req.query())
-  // 追加した順に並んでいるので、逆順にすると作成日の新しい順になる
-  const items = invoices.filter((invoice) => !status || invoice.status === status).reverse()
-  return c.json({ items })
+  // 作成日の新しい順。作成日時が同じときは後から登録したほうを先にする
+  const statement = status
+    ? c.env.DB.prepare(
+        'SELECT * FROM invoices WHERE status = ? ORDER BY created_at DESC, rowid DESC',
+      ).bind(status)
+    : c.env.DB.prepare('SELECT * FROM invoices ORDER BY created_at DESC, rowid DESC')
+  const { results } = await statement.all<InvoiceRow>()
+  return c.json({ items: results.map(toInvoice) })
 })
 
-app.get('/invoices/:id', (c) => {
-  return c.json(findInvoice(c.req.param('id')))
+app.get('/invoices/:id', async (c) => {
+  return c.json(await findInvoice(c.env.DB, c.req.param('id')))
 })
 
 app.post('/invoices', async (c) => {
@@ -76,61 +117,85 @@ app.post('/invoices', async (c) => {
     updatedAt: now,
     decidedAt: null,
   }
-  invoices.push(invoice)
+  await c.env.DB.prepare(
+    `INSERT INTO invoices
+       (id, client_name, amount, status, rejection_reason, created_at, updated_at, decided_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(
+      invoice.id,
+      invoice.clientName,
+      invoice.amount,
+      invoice.status,
+      invoice.rejectionReason,
+      invoice.createdAt,
+      invoice.updatedAt,
+      invoice.decidedAt,
+    )
+    .run()
 
   return c.json(invoice, 201)
 })
 
+// draft のときだけ編集できる。指定されなかった項目は今の値のまま
 app.patch('/invoices/:id', async (c) => {
-  const invoice = findInvoice(c.req.param('id'))
+  const id = c.req.param('id')
+  await findInvoice(c.env.DB, id)
   const input = validate(updateInvoiceSchema, await readJsonBody(c))
-  assertStatus(invoice, 'draft', '編集')
 
-  if (input.clientName !== undefined) invoice.clientName = input.clientName
-  if (input.amount !== undefined) invoice.amount = input.amount
-  invoice.updatedAt = new Date().toISOString()
-
+  const invoice = await updateWhenStatus(
+    c.env.DB,
+    id,
+    'draft',
+    '編集',
+    'client_name = COALESCE(?, client_name), amount = COALESCE(?, amount), updated_at = ?',
+    [input.clientName ?? null, input.amount ?? null, new Date().toISOString()],
+  )
   return c.json(invoice)
 })
 
 // draft → approved（approved は最終状態で、戻せない）
-app.post('/invoices/:id/approve', (c) => {
-  const invoice = findInvoice(c.req.param('id'))
-  assertStatus(invoice, 'draft', '承認')
-
+app.post('/invoices/:id/approve', async (c) => {
   const now = new Date().toISOString()
-  invoice.status = 'approved'
-  invoice.decidedAt = now
-  invoice.updatedAt = now
-
+  const invoice = await updateWhenStatus(
+    c.env.DB,
+    c.req.param('id'),
+    'draft',
+    '承認',
+    "status = 'approved', decided_at = ?, updated_at = ?",
+    [now, now],
+  )
   return c.json(invoice)
 })
 
 // draft → rejected（理由は必須）
 app.post('/invoices/:id/reject', async (c) => {
-  const invoice = findInvoice(c.req.param('id'))
+  const id = c.req.param('id')
+  await findInvoice(c.env.DB, id)
   const input = validate(rejectInvoiceSchema, await readJsonBody(c))
-  assertStatus(invoice, 'draft', '却下')
 
   const now = new Date().toISOString()
-  invoice.status = 'rejected'
-  invoice.rejectionReason = input.reason
-  invoice.decidedAt = now
-  invoice.updatedAt = now
-
+  const invoice = await updateWhenStatus(
+    c.env.DB,
+    id,
+    'draft',
+    '却下',
+    "status = 'rejected', rejection_reason = ?, decided_at = ?, updated_at = ?",
+    [input.reason, now, now],
+  )
   return c.json(invoice)
 })
 
 // rejected → draft（却下理由と判断日時は消す）
-app.post('/invoices/:id/reopen', (c) => {
-  const invoice = findInvoice(c.req.param('id'))
-  assertStatus(invoice, 'rejected', '差し戻し')
-
-  invoice.status = 'draft'
-  invoice.rejectionReason = null
-  invoice.decidedAt = null
-  invoice.updatedAt = new Date().toISOString()
-
+app.post('/invoices/:id/reopen', async (c) => {
+  const invoice = await updateWhenStatus(
+    c.env.DB,
+    c.req.param('id'),
+    'rejected',
+    '差し戻し',
+    "status = 'draft', rejection_reason = NULL, decided_at = NULL, updated_at = ?",
+    [new Date().toISOString()],
+  )
   return c.json(invoice)
 })
 
